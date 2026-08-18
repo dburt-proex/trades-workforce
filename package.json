@@ -1,0 +1,12 @@
+{
+  "name": "trades-workforce",
+  "private": true,
+  "workspaces": ["shared", "server", "client", "mcp"],
+  "scripts": {
+    "dev": "npm run dev -w server",
+    "build": "npm run build -w client",
+    "start": "npm run start -w server",
+    "test": "npm run test -w server && npm run test -w mcp",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w shared && npm run typecheck -w mcp"
+  }
+}

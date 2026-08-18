@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: trades-workforce
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: TW_ENV
+        value: production
+      - key: TW_AUTH_TOKENS
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: TW_MODEL_ID
+        value: claude-sonnet-4-6
+      - key: AIRTABLE_PAT
+        sync: false
+      - key: TW_AIRTABLE_BASE_ID
+        sync: false
+      - key: TW_AIRTABLE_TABLE_ID
+        sync: false
+      - key: GMAIL_CLIENT_ID
+        sync: false
+      - key: GMAIL_CLIENT_SECRET
+        sync: false
+      - key: GMAIL_REFRESH_TOKEN
+        sync: false
+      - key: TW_APPROVAL_TTL_HOURS
+        value: "24"
+      # Render disks: attach a persistent disk and point TW_DATA_DIR at it
+      - key: TW_DATA_DIR
+        value: /var/data
+    disk:
+      name: ledger
+      mountPath: /var/data
+      sizeGB: 1

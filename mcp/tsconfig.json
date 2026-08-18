@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler",
+    "strict": true, "skipLibCheck": true, "noEmit": true,
+    "types": ["node"],
+    "paths": { "@tw/shared": ["../shared/src/index.ts"] }
+  },
+  "include": ["src", "test", "../shared/src", "../server/src"]
+}
