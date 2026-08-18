@@ -6,6 +6,11 @@ right specialist, and gets it moving. Anything sensitive waits for your OK
 before it goes out. Everything the team does is recorded, so you can always
 see what happened and why.
 
+This is a governed system, not a chatbot with a "send" button: every action
+the AI could take on your behalf passes through a deterministic policy gate
+— code, not a prompt — before it can happen, and the model can never grant
+itself permission to act.
+
 ## What it does
 
 - **You ask in plain language.** "Follow up with every estimate open three
@@ -22,6 +27,146 @@ see what happened and why.
 - **Nothing happens off the books.** Every message sent, draft created, and
   decision made is logged, so you (or anyone with auditor access) can see
   exactly what the team did and why.
+- **Leads can arrive without a human typing them in.** A web form, an
+  email-parsing service, or a call-transcription pipeline can post directly
+  to a webhook — it runs through the exact same gate as everything else.
+  See [External lead intake](#external-lead-intake) below.
+
+## Architecture at a glance
+
+```mermaid
+flowchart TB
+    A1["Owner types a request<br/>(Chief thread)"] --> CHIEF
+    A2["Time-based signals:<br/>open estimates, completed jobs,<br/>unconfirmed appointments, reviews"] --> CHIEF
+    A3["External lead webhook<br/>POST /api/intake/lead"] --> CHIEF
+
+    CHIEF{{"Chief of Operations<br/>parses intent · plans work · delegates<br/>never self-approves"}}
+
+    CHIEF --> S1[Receptionist]
+    CHIEF --> S2["Inside Sales"]
+    CHIEF --> S3[Support]
+    CHIEF --> S4[Reputation]
+    CHIEF --> S5["SMS Follow-up"]
+
+    S1 & S2 & S3 & S4 & S5 --> CASA{{"CASA policy gate<br/>deterministic code, not a prompt"}}
+
+    CASA -->|ALLOW| EXEC["Execute automatically"]
+    CASA -->|REVIEW| APPR["Approvals inbox — human decides"]
+    CASA -->|HALT| STOP["Stopped, plain-language reason"]
+
+    APPR -->|approve / edit| EXEC
+    APPR -->|decline| STOP
+
+    EXEC --> D1["Airtable — real"]
+    EXEC --> D2["Gmail draft — real, draft-only"]
+    EXEC --> D3["SMS — mock; BLOCKED in production<br/>until a provider is wired in"]
+
+    EXEC --> LEDGER[("Hash-chained ledger<br/>append-only, per tenant")]
+    STOP --> LEDGER
+    APPR --> LEDGER
+```
+
+## How a request gets governed
+
+Every trigger — regardless of source — runs the same two-gate pipeline.
+Nothing skips it, including work the Chief plans for itself.
+
+```mermaid
+sequenceDiagram
+    participant T as Trigger (any source)
+    participant P as Pipeline
+    participant M as Model (classify + draft)
+    participant C as CASA engine
+    participant H as Human approver
+    participant Adp as Adapter
+    participant L as Ledger
+
+    T->>P: raw trigger text
+    P->>P: normalizeIntake()<br/>PII redacted for the model, raw kept server-side
+    P->>M: classifyRouting(redacted text)
+    M-->>P: RoutingClassification (Zod-validated tool output)
+    P->>C: evaluatePreDraft()
+    C-->>P: gate #1 — ALLOW / REVIEW / HALT
+    P->>L: append POLICY_EVALUATED
+
+    P->>M: generateDraft()
+    M-->>P: AgentDraft + claims
+    P->>P: build EXACT action payloads<br/>(recipients from secured intake, never the model)
+    P->>C: evaluateExecution(payloads)
+    C-->>P: gate #2 — final verdict
+    P->>L: append POLICY_EVALUATED
+
+    alt gate = ALLOW
+        P->>Adp: execute(action)
+        Adp-->>P: verified IntegrationResult
+        P->>L: append ACTION_SUCCEEDED / FAILED
+    else gate = REVIEW
+        P->>H: approval card — exact content, recipient, why, what happens if declined
+        H-->>P: approve (bound to payload hash) / decline
+        P->>Adp: execute — only if approved and hash still matches
+        Adp-->>P: verified IntegrationResult
+        P->>L: append APPROVED / DECLINED, ACTION_SUCCEEDED
+    else gate = HALT
+        P->>L: append HALTED — no external action, ever
+    end
+```
+
+## Data model
+
+<details>
+<summary>Expand — how the core records relate (click to view)</summary>
+
+```mermaid
+flowchart LR
+    WI["WorkItem<br/>the owner-visible unit of work"]
+    DEC["Decision<br/>one classify → draft → gate run"]
+    AP["ActionProposal<br/>one exact, hashed payload"]
+    CASAD["CasaDecision<br/>ALLOW/REVIEW/HALT + matched rules"]
+    AR["ApprovalRecord<br/>bound to payloadHash"]
+    IR["IntegrationResult<br/>verified provider outcome"]
+    LE["LedgerEvent<br/>hash-chained, append-only"]
+
+    WI -->|"drives one"| DEC
+    DEC -->|"proposes N"| AP
+    DEC -->|"evaluated by"| CASAD
+    AP -->|"approved via"| AR
+    AR -.->|"invalidated if payloadHash<br/>changes or TTL expires"| AP
+    AP -->|"dispatched to produce"| IR
+    DEC -->|"every step appends a"| LE
+    AR -->|"appends a"| LE
+    IR -->|"appends a"| LE
+```
+
+The ledger is the only durable evidence store. `WorkItem` and pending-approval
+state are file-snapshot convenience state — rebuildable, not audit history.
+Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+</details>
+
+## Work item lifecycle
+
+<details>
+<summary>Expand — status transitions (click to view)</summary>
+
+```mermaid
+stateDiagram-v2
+    [*] --> ready
+    ready --> working
+    working --> waiting_approval: gate = REVIEW
+    working --> waiting_info: needs owner input
+    working --> completed: gate = ALLOW, executed OK
+    working --> stopped: gate = HALT
+    working --> failed: adapter failed after retries
+    waiting_approval --> completed: approved + executed OK
+    waiting_approval --> stopped: declined
+    waiting_approval --> failed: approved, execution failed
+    waiting_info --> working: owner supplies missing info
+    stopped --> [*]
+    completed --> [*]
+    failed --> [*]
+```
+
+</details>
 
 ## Run it (3 commands, no credentials needed)
 
@@ -38,6 +183,27 @@ automatically so you can try each role. Sample customers, jobs, and a few
 realistic situations (an open review, an unconfirmed appointment, a missed
 call) are pre-loaded so the main screens — Home, Chief thread, Approvals,
 Activity — have something to show you right away.
+
+## External lead intake
+
+`POST /api/intake/lead` lets a machine caller — a web form service, an
+email-parsing pipeline, Zapier/Make, a call-transcription service — post raw
+lead text directly, in place of an owner typing it into the Chief thread.
+
+```bash
+curl -X POST http://localhost:8080/api/intake/lead \
+  -H "Authorization: Bearer dev-operator" \
+  -H "Content-Type: application/json" \
+  -d '{"raw_text": "Hi, interested in a quote for a water heater install. Email: jordan@example.com", "source": "web_form"}'
+```
+
+No separate extraction or validation logic runs for this path — it calls the
+same `route → draft → CASA → execute-if-ALLOW` pipeline as every other
+trigger. A clean lead can auto-complete under ALLOW; anything with a risk
+signal (financial, legal, safety) gates REVIEW or HALT exactly as it would
+if an owner had typed the same text. Issue a dedicated operator-role token
+per external source (see `.env.example`) so it's independently revocable and
+attributable in the ledger.
 
 ## Go live
 
@@ -63,11 +229,6 @@ environment variables, and the one-service Render deploy.
 
 ## Under the hood (for technical reviewers)
 
-This is a governed system, not a chatbot with a "send" button. Every action
-the AI workforce could take on your behalf — sending a message, creating a
-record, texting a customer — passes through a deterministic policy gate
-before it can happen, and the model never grants itself permission to act.
-
 - **The gate is code, not a prompt.** A rules engine (CASA) evaluates every
   proposed action and returns ALLOW, REVIEW, or HALT. The model classifies,
   drafts, and recommends; it cannot lower a gate or approve its own work.
@@ -84,3 +245,19 @@ Full detail: **[docs/GOVERNANCE.md](docs/GOVERNANCE.md)** (the rule table)
 and **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** (data flow and trust
 boundaries). Test/build verification evidence: **[docs/TEST_EVIDENCE.md](docs/TEST_EVIDENCE.md)**.
 Full build report: **[docs/IMPLEMENTATION_REPORT.md](docs/IMPLEMENTATION_REPORT.md)**.
+
+## Known limitations
+
+Stated plainly rather than left implicit — see [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)
+and `HANDOFF.md` for the full, current list:
+
+- SMS is mock-only; production sending is intentionally `BLOCKED
+  INTEGRATION_NOT_CONFIGURED` until a real provider is wired in — it never
+  silently pretends to succeed.
+- No background scheduler yet — timed follow-ups (e.g. "3 days after an
+  estimate") only run when the Chief is asked, not on their own clock.
+- Working state (pending approvals, work-item status) is in-memory/file-
+  snapshot per instance; a restart drops in-flight state but never executed
+  history — the ledger is the durable record.
+- No client-side automated test suite (server + mcp are covered; frontend's
+  current gate is `tsc --noEmit`).
