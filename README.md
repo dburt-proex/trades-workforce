@@ -137,9 +137,16 @@ flowchart LR
     IR -->|"appends a"| LE
 ```
 
-The ledger is the only durable evidence store. `WorkItem` and pending-approval
-state are file-snapshot convenience state — rebuildable, not audit history.
-Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The ledger is the only durable evidence store. `WorkItem` is file-snapshot
+convenience state (`work.<tenant>.json`, rewritten on every create/update) —
+rebuildable, not audit history. Pending-approval state is not: the live
+`Decision` (including the in-flight `approvals` map in
+`server/src/pipeline.ts`) lives only in an in-process `Map` and is never
+written to disk anywhere in this codebase. A restart wipes it irrecoverably —
+a `WorkItem` can reload from its JSON snapshot still showing `status:
+waiting_approval`, but `pipeline.get()` returns nothing for its
+`decisionId`, so there is no approval card, no exact payload, and nothing
+left to execute. Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 </details>
 
@@ -150,8 +157,7 @@ Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ```mermaid
 stateDiagram-v2
-    [*] --> ready
-    ready --> working
+    [*] --> working
     working --> waiting_approval: gate = REVIEW
     working --> waiting_info: needs owner input
     working --> completed: gate = ALLOW, executed OK
@@ -160,11 +166,22 @@ stateDiagram-v2
     waiting_approval --> completed: approved + executed OK
     waiting_approval --> stopped: declined
     waiting_approval --> failed: approved, execution failed
-    waiting_info --> working: owner supplies missing info
     stopped --> [*]
     completed --> [*]
     failed --> [*]
 ```
+
+`ready` is defined in the `WorkItemStatus` enum and referenced in read-side
+"open work" filters (`chief.ts`), but no code path ever assigns it —
+`createItem()` always sets `working` (or an explicit override such as
+`waiting_info`). It's defined but currently unreachable, so it's omitted
+from the transition diagram above.
+
+`waiting_info` is currently a dead end, not a detour back to `working`: it's
+set via the `finishAs` param in `chief.ts`, but no code path reads that
+status to resume the item. There is no "supply missing info" API today —
+until one is built, a `waiting_info` item stays there (or is manually
+stopped via `POST /work/:workItemId/stop`).
 
 </details>
 
@@ -256,8 +273,11 @@ and `HANDOFF.md` for the full, current list:
   silently pretends to succeed.
 - No background scheduler yet — timed follow-ups (e.g. "3 days after an
   estimate") only run when the Chief is asked, not on their own clock.
-- Working state (pending approvals, work-item status) is in-memory/file-
-  snapshot per instance; a restart drops in-flight state but never executed
-  history — the ledger is the durable record.
+- Working state is not uniformly durable: work-item status is file-snapshot
+  per instance (`work.<tenant>.json`) and reloads after a restart, but
+  pending-approval state (the in-flight `Decision`/`approvals` map in
+  `pipeline.ts`) is in-memory only and does not survive a restart. Neither
+  gap touches executed history — the ledger is the durable record of what
+  already happened.
 - No client-side automated test suite (server + mcp are covered; frontend's
   current gate is `tsc --noEmit`).
